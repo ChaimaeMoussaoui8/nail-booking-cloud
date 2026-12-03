@@ -1,0 +1,56 @@
+#!/bin/bash
+set -e
+
+apt-get update
+apt-get install -y docker.io docker-compose-v2
+systemctl enable --now docker
+
+DISK=/dev/disk/azure/scsi1/lun0
+while [ ! -e $DISK ]; do sleep 5; done
+if ! blkid $DISK; then mkfs.ext4 $DISK; fi
+UUID=$(blkid -s UUID -o value $DISK)
+mkdir -p /data
+grep -q "$UUID" /etc/fstab || echo "UUID=$UUID /data ext4 defaults,nofail 0 2" >> /etc/fstab
+mount -a
+
+mkdir -p /opt/nail-booking
+cat > /opt/nail-booking/compose.yaml <<'COMPOSE'
+services:
+  catalog:
+    image: ${catalog_image}
+    ports:
+      - "8001:8000"
+    restart: unless-stopped
+
+  appointments:
+    image: ${appointments_image}
+    ports:
+      - "8002:8000"
+    environment:
+      CATALOG_URL: http://catalog:8000
+      DATABASE_URL: postgresql://${db_user}:${db_password}@db:5432/${db_name}
+    depends_on:
+      db:
+        condition: service_healthy
+      catalog:
+        condition: service_started
+    restart: unless-stopped
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${db_user}
+      POSTGRES_PASSWORD: ${db_password}
+      POSTGRES_DB: ${db_name}
+    volumes:
+      - /data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${db_user} -d ${db_name}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+COMPOSE
+
+cd /opt/nail-booking
+docker compose up -d
