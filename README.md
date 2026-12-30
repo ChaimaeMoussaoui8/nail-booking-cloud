@@ -13,7 +13,7 @@ Aplicación nativa de la nube (*Cloud-Native Application*) para gestionar las ci
 | Hito 1 | Definición del proyecto, modelo de negocio y arquitectura | Completado |
 | Hito 2 | Microservicios, contenedores, Docker Compose e integración continua | Completado |
 | Hito 3 | Infraestructura como código | Completado |
-| Hito 4 | Despliegue continuo | Pendiente |
+| Hito 4 | Despliegue continuo | Completado |
 | Hito 5 | Observabilidad, pruebas de carga y versión final | Pendiente |
 
 Los dos microservicios están implementados en **Python 3.13 con FastAPI**, con sus pruebas unitarias y de integración. La aplicación completa se levanta en local con un único comando (`docker compose up`).
@@ -31,7 +31,8 @@ Los dos microservicios están implementados en **Python 3.13 con FastAPI**, con 
 7. [Contenedores](#7-contenedores)
 8. [Integración continua](#8-integración-continua)
 9. [Infraestructura como código](#9-infraestructura-como-código)
-10. [Gestión del proyecto](#10-gestión-del-proyecto)
+10. [Despliegue continuo](#10-despliegue-continuo)
+11. [Gestión del proyecto](#11-gestión-del-proyecto)
 
 ---
 
@@ -479,7 +480,153 @@ Destroy complete! Resources: 1 destroyed.
 ---
 
 
-## 10. Gestión del proyecto
+## 10. Despliegue continuo
+
+El despliegue continuo conecta las imágenes publicadas en GitHub Container Registry (Hito 2) con la infraestructura de Azure creada con Terraform (Hito 3). Se define en [`.github/workflows/cd.yml`](.github/workflows/cd.yml) y usa el script [`deploy/deploy.sh`](deploy/deploy.sh).
+
+### Flujo del pipeline
+
+```
+push a main
+     |
+     v
++-----------+   éxito    +--------------------------+   sin deriva   +---------------------------+
+|    CI     | ---------> | Auditoría del Reconciler | -------------> | Despliegue                |
+| lint,     |            | terraform plan           |                | reemplazo inmutable       |
+| tests,    |            | -detailed-exitcode       |                | sha-xxxxxxx en la VM      |
+| imágenes  |            +--------------------------+                +---------------------------+
++-----------+                       |                                             |
+     |                              | deriva                                      v
+     | fallo o cancelado            v                                   Verificación desde Internet
+     v                     Despliegue detenido                          (curl a la IP pública)
+CD omitido
+```
+
+- **Activación automática**: el workflow se dispara con `workflow_run` cuando termina el workflow `CI` en la rama `main`. Solo continúa si CI terminó con éxito y fue un `push`; si CI falla o se cancela, el CD se omite. También se puede lanzar a mano con `workflow_dispatch`.
+- **Concurrencia**: el grupo `cd-production` impide que dos despliegues se ejecuten a la vez.
+
+### Auditoría del Reconciler
+
+El primer job ejecuta `terraform plan -detailed-exitcode` contra el estado remoto antes de desplegar:
+
+| Código de salida | Significado | Acción |
+|---|---|---|
+| `0` | La infraestructura coincide con el código | Continúa el despliegue |
+| `2` | Hay deriva (cambio manual fuera de Terraform) | Se detiene el despliegue con un error |
+| `1` | Error de Terraform | Se detiene el despliegue |
+
+Se ha elegido **detener** el despliegue en lugar de reconciliar automáticamente: un cambio manual puede ser un error o una intervención urgente, y es una persona quien decide si se revierte con `terraform apply`. Así la identidad del pipeline no necesita permisos de escritura sobre la red.
+
+### Estrategia de actualización: reemplazo inmutable
+
+- CI publica cada imagen con la etiqueta del commit (`sha-xxxxxxx`), que nunca se reutiliza. El CD despliega siempre esa etiqueta, nunca `latest`, por lo que cada versión desplegada se puede identificar y repetir.
+- El script `deploy.sh` se ejecuta dentro de la VM con `az vm run-command`, a través de la API de Azure. No hace falta abrir el puerto SSH a los runners de GitHub.
+- Pasos del script:
+  1. Guarda la etiqueta anterior y escribe la nueva en `/opt/nail-booking/.env`.
+  2. Descarga las imágenes nuevas (`docker compose pull`) **antes** de parar nada, para reducir la caída del servicio a unos segundos.
+  3. Sustituye los contenedores `catalog` y `appointments` por otros nuevos (`docker compose up -d --no-deps`). La base de datos no se reinicia.
+  4. Comprueba durante 60 segundos que `/services` y `/technicians` responden.
+  5. Si no responden, vuelve a la etiqueta anterior (**rollback**) y el job falla.
+- Al final, el pipeline comprueba desde Internet que los dos servicios responden en la IP pública.
+
+### Seguridad y secretos
+
+**Autenticación sin contraseñas (OIDC).** GitHub Actions inicia sesión en Azure con un token OIDC de corta duración. La identidad `gh-nail-booking-cd` solo acepta tokens de este repositorio y de la rama `main` (credencial federada `repo:ChaimaeMoussaoui8@337455372/nail-booking-cloud@1414693075:ref:refs/heads/main`, que incluye los identificadores numéricos de la cuenta y del repositorio). No existe ninguna clave de Azure guardada.
+
+**GitHub Secrets.** Todos los valores sensibles están en *Repository secrets* y se pasan a Terraform como variables `TF_VAR_*`:
+
+| Secreto | Uso |
+|---|---|
+| `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | Inicio de sesión OIDC en Azure |
+| `TF_VAR_DB_PASSWORD` | Contraseña de PostgreSQL |
+| `TF_VAR_ADMIN_CIDR` | IP permitida para SSH |
+| `SSH_PUBLIC_KEY` | Clave pública de la VM |
+
+![Secretos del repositorio](docs/hito4/02-secrets.png)
+
+**Mínimo privilegio (IAM).** La identidad del pipeline tiene solo tres roles, cada uno limitado al recurso que necesita:
+
+| Rol | Ámbito | Para qué |
+|---|---|---|
+| `Reader` | Grupo `rg-nail-booking` | Leer los recursos en `terraform plan` |
+| `Virtual Machine Contributor` | Solo la VM `vm-nail-booking` | Ejecutar `deploy.sh` con `run-command` |
+| `Storage Blob Data Contributor` | Solo el contenedor `tfstate` | Leer el estado y crear el bloqueo |
+
+No puede crear, modificar ni borrar redes, reglas de seguridad ni otros recursos, ni acceder al resto de la suscripción. El backend de Terraform usa autenticación de Microsoft Entra ID (`use_azuread_auth = true`) en lugar de las claves de la cuenta de almacenamiento.
+
+![Roles de la identidad del pipeline](docs/hito4/01-roles-iam.png)
+
+### Cumplimiento del RGPD
+
+- Todos los recursos, incluido el estado de Terraform y el disco con los datos de PostgreSQL, están en la región **`spaincentral`** (Madrid, España), dentro de la Unión Europea.
+- La variable `location` tiene una validación que **rechaza cualquier región fuera de la UE**: `terraform plan` falla con el mensaje "La región debe estar en la Unión Europea (RGPD)".
+- Todos los recursos llevan la etiqueta `data-residency = eu`.
+
+```hcl
+validation {
+  condition     = contains(["spaincentral", "germanywestcentral", "italynorth", "polandcentral", "austriaeast", "francecentral", "westeurope", "northeurope", "swedencentral"], var.location)
+  error_message = "La región debe estar en la Unión Europea (RGPD)."
+}
+```
+
+### Evidencias
+
+**1. Infraestructura creada** en `spaincentral` con `terraform apply`.
+
+![terraform apply](docs/hito4/00-apply.png)
+
+**2. CD omitido cuando CI no termina con éxito.** Al cancelar CI, el CD no despliega.
+
+![CD omitido](docs/hito4/03-cd-omitido.png)
+
+**3. Despliegue correcto.** La auditoría no detecta deriva y se despliega la imagen del commit.
+
+![CD correcto](docs/hito4/04-cd-ok.png)
+
+![Salida del despliegue](docs/hito4/05-deploy-ok.png)
+
+En el log se ve la etiqueta inmutable `sha-c8fe336` en los contenedores y los secretos ocultos (`***`):
+
+![Etiqueta desplegada y secretos ocultos](docs/hito4/05b-deploy-tag.png)
+
+**4. Deriva detectada.** Se cambia a mano el origen de la regla SSH del grupo `nsg-public`:
+
+```bash
+az network nsg rule update --resource-group rg-nail-booking --nsg-name nsg-public --name allow-ssh-admin --source-address-prefixes "*"
+```
+
+Al volver a ejecutar el CD, la auditoría falla y el despliegue no se ejecuta.
+
+![Deriva detectada](docs/hito4/06-drift-detectado.png)
+
+**5. Reconciliación.** `terraform apply` devuelve la regla al estado del código (1 recurso modificado):
+
+![terraform apply reconcilia](docs/hito4/06b-apply-reconcilia.png)
+
+Después, el CD vuelve a pasar la auditoría y despliega:
+
+![Historial del CD](docs/hito4/07-cd-reconciliado.png)
+
+El historial de ejecuciones del CD resume el experimento:
+
+| Ejecución | Resultado | Qué demuestra |
+|---|---|---|
+| #1 y #2 | Omitido | El CD no se ejecuta si CI no termina con éxito |
+| #3 | Correcto | Despliegue normal sin deriva |
+| #4 | Fallido | Deriva detectada, despliegue detenido |
+| #5 | Correcto | Tras reconciliar con `terraform apply`, el despliegue vuelve a funcionar |
+
+La infraestructura se mantiene activa para el Hito 5 (pruebas de carga) y se destruirá con `terraform destroy` al terminarlo.
+
+### Problemas encontrados
+
+- La cuenta de Microsoft se bloqueó temporalmente por inicios de sesión desde varias ubicaciones (equipo local y Codespace). Para no repetirlo, la parte de Azure se ha hecho desde **Azure Cloud Shell**, que ya tiene la sesión iniciada.
+- El primer intento del CD falló con `AADSTS700213: No matching federated identity record found`: GitHub envía ahora el *subject* del token OIDC con los identificadores numéricos de la cuenta y del repositorio. Se añadió una credencial federada con ese formato.
+- Los runners de GitHub tardaron más de lo normal en asignarse (trabajos en estado *Queued*). No era un error del workflow.
+
+---
+
+## 11. Gestión del proyecto
 
 ### Estrategia de ramas
 
