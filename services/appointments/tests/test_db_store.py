@@ -64,3 +64,7 @@ def test_cancelar_actualiza_la_base_de_datos(store):
 def test_cita_inexistente(store):
     with pytest.raises(AppointmentNotFound):
         store.get(999)
+
+
+def test_ping(store):
+    store.ping()

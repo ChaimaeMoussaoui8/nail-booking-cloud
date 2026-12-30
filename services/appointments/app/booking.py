@@ -35,6 +35,9 @@ class AppointmentStore:
     def appointments(self) -> list[dict]:
         return self._appointments
 
+    def ping(self) -> None:
+        return None
+
     def add(self, appointment: dict) -> dict:
         appointment["id"] = self._next_id
         self._next_id += 1

@@ -39,6 +39,10 @@ class PostgresAppointmentStore:
                     raise
                 time.sleep(wait_seconds)
 
+    def ping(self) -> None:
+        with self._connect() as conn:
+            conn.execute("SELECT 1")
+
     @property
     def appointments(self) -> list[dict]:
         with self._connect() as conn:

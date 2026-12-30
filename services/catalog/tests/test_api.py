@@ -29,3 +29,9 @@ def test_quote_correcto():
 def test_quote_servicio_desconocido_devuelve_400():
     response = client.post("/quote", json={"service_id": "no-existe"})
     assert response.status_code == 400
+
+
+def test_health():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"

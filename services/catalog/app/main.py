@@ -2,9 +2,12 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from app.catalog_data import EXTRAS, SERVICES
+from app.logs import add_request_logging, setup_logging
 from app.pricing import QuoteError, calculate_quote
 
+logger = setup_logging("catalog")
 app = FastAPI(title="Servicio de Catálogo")
+add_request_logging(app, logger)
 
 
 class ExtraItem(BaseModel):
@@ -15,6 +18,11 @@ class ExtraItem(BaseModel):
 class QuoteRequest(BaseModel):
     service_id: str
     extras: list[ExtraItem] = []
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "catalog"}
 
 
 @app.get("/services")

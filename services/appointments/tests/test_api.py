@@ -8,6 +8,9 @@ from app.main import app, get_catalog, get_now, get_store
 
 
 class FakeCatalog:
+    def ping(self):
+        return None
+
     def quote(self, service_id, extras):
         if service_id == "no-existe":
             raise InvalidBooking("Servicio desconocido: no-existe")
@@ -68,3 +71,21 @@ def test_cancelar_y_agenda(client):
 
 def test_cancelar_inexistente(client):
     assert client.delete("/appointments/42").status_code == 404
+
+
+class DownCatalog(FakeCatalog):
+    def ping(self):
+        raise ConnectionError("catalog down")
+
+
+def test_health_ok(client):
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["checks"] == {"database": "ok", "catalog": "ok"}
+
+
+def test_health_catalogo_caido(client):
+    app.dependency_overrides[get_catalog] = lambda: DownCatalog()
+    response = client.get("/health")
+    assert response.status_code == 503
+    assert response.json()["checks"]["catalog"] == "error"
