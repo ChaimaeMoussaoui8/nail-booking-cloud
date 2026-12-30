@@ -2,6 +2,8 @@ import os
 from datetime import date, datetime
 from typing import Annotated
 
+import httpx
+import psycopg
 from fastapi import Depends, FastAPI, Query, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -15,6 +17,7 @@ from app.booking import (
     technician_agenda,
 )
 from app.catalog_client import CatalogClient
+from app.logs import add_request_logging, setup_logging
 from app.schedule_data import TECHNICIANS
 
 
@@ -30,7 +33,9 @@ def create_store():
     return db_store
 
 
+logger = setup_logging("appointments")
 app = FastAPI(title="Servicio de Citas")
+add_request_logging(app, logger)
 store = create_store()
 
 
@@ -69,6 +74,21 @@ class AppointmentRequest(BaseModel):
 @app.exception_handler(BookingError)
 def handle_booking_error(request, error: BookingError):
     return JSONResponse(status_code=error.status_code, content={"error": str(error)})
+
+
+@app.get("/health")
+def health(store: Store, catalog: Catalog):
+    checks = {}
+    for name, check in (("database", store.ping), ("catalog", catalog.ping)):
+        try:
+            check()
+            checks[name] = "ok"
+        except (OSError, httpx.HTTPError, psycopg.Error) as error:
+            logger.warning("health check failed", extra={"fields": {"check": name, "error": str(error)}})
+            checks[name] = "error"
+    healthy = all(value == "ok" for value in checks.values())
+    body = {"status": "ok" if healthy else "error", "service": "appointments", "checks": checks}
+    return JSONResponse(status_code=200 if healthy else 503, content=body)
 
 
 @app.get("/technicians")

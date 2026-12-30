@@ -15,6 +15,9 @@ class CatalogClient:
     def __init__(self, base_url: str = CATALOG_URL):
         self.base_url = base_url
 
+    def ping(self) -> None:
+        httpx.get(f"{self.base_url}/health", timeout=2).raise_for_status()
+
     def quote(self, service_id: str, extras: list[dict]) -> dict:
         try:
             response = httpx.post(

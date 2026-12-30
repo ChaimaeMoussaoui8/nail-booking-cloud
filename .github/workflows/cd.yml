@@ -102,6 +102,6 @@ jobs:
 
       - name: Verificar desde Internet
         run: |
-          curl -fsS "http://${{ needs.audit.outputs.public_ip }}:8001/services"
+          curl -fsS "http://${{ needs.audit.outputs.public_ip }}:8001/health"
           echo
-          curl -fsS "http://${{ needs.audit.outputs.public_ip }}:8002/technicians"
+          curl -fsS "http://${{ needs.audit.outputs.public_ip }}:8002/health"
