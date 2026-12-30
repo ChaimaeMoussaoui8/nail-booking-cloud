@@ -2,7 +2,7 @@
 set -e
 
 apt-get update
-apt-get install -y docker.io docker-compose-v2
+apt-get install -y docker.io docker-compose-v2 curl
 systemctl enable --now docker
 
 DISK=/dev/disk/azure/scsi1/lun0
@@ -17,13 +17,13 @@ mkdir -p /opt/nail-booking
 cat > /opt/nail-booking/compose.yaml <<'COMPOSE'
 services:
   catalog:
-    image: ${catalog_image}
+    image: ${catalog_image}:$${IMAGE_TAG:-latest}
     ports:
       - "8001:8000"
     restart: unless-stopped
 
   appointments:
-    image: ${appointments_image}
+    image: ${appointments_image}:$${IMAGE_TAG:-latest}
     ports:
       - "8002:8000"
     environment:

@@ -13,6 +13,7 @@ terraform {
     storage_account_name = "tfstatenail3433"
     container_name       = "tfstate"
     key                  = "nail-booking.tfstate"
+    use_azuread_auth     = true
   }
 }
 

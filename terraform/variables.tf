@@ -5,6 +5,11 @@ variable "subscription_id" {
 variable "location" {
   type    = string
   default = "spaincentral"
+
+  validation {
+    condition     = contains(["spaincentral", "germanywestcentral", "italynorth", "polandcentral", "austriaeast", "francecentral", "westeurope", "northeurope", "swedencentral"], var.location)
+    error_message = "La región debe estar en la Unión Europea (RGPD)."
+  }
 }
 
 variable "resource_group_name" {
@@ -33,7 +38,7 @@ variable "admin_cidr" {
 
 variable "vm_size" {
   type    = string
-  default = "Standard_B2ats_v2"
+  default = "Standard_B2ts_v2"
 }
 
 variable "admin_username" {
@@ -41,9 +46,8 @@ variable "admin_username" {
   default = "azureuser"
 }
 
-variable "ssh_public_key_path" {
-  type    = string
-  default = "~/.ssh/nail_azure.pub"
+variable "ssh_public_key" {
+  type = string
 }
 
 variable "data_disk_size_gb" {
@@ -53,12 +57,12 @@ variable "data_disk_size_gb" {
 
 variable "catalog_image" {
   type    = string
-  default = "ghcr.io/chaimaemoussaoui8/nail-booking-catalog:latest"
+  default = "ghcr.io/chaimaemoussaoui8/nail-booking-catalog"
 }
 
 variable "appointments_image" {
   type    = string
-  default = "ghcr.io/chaimaemoussaoui8/nail-booking-appointments:latest"
+  default = "ghcr.io/chaimaemoussaoui8/nail-booking-appointments"
 }
 
 variable "db_user" {
