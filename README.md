@@ -14,9 +14,30 @@ Aplicación nativa de la nube (*Cloud-Native Application*) para gestionar las ci
 | Hito 2 | Microservicios, contenedores, Docker Compose e integración continua | Completado |
 | Hito 3 | Infraestructura como código | Completado |
 | Hito 4 | Despliegue continuo | Completado |
-| Hito 5 | Observabilidad, pruebas de carga y versión final | Pendiente |
+| Hito 5 | Observabilidad, pruebas de carga y versión final | Completado |
 
-Los dos microservicios están implementados en **Python 3.13 con FastAPI**, con sus pruebas unitarias y de integración. La aplicación completa se levanta en local con un único comando (`docker compose up`).
+Los dos microservicios están implementados en **Python 3.13 con FastAPI**, con sus pruebas unitarias y de integración. La aplicación se levanta en local con un único comando (`docker compose up`) y se despliega en **Microsoft Azure** (región `spaincentral`) con Terraform y un pipeline de despliegue continuo en GitHub Actions.
+
+### Aplicación en vivo
+
+| Servicio | URL |
+|---|---|
+| Catálogo | http://158.158.45.14:8001/services |
+| Citas | http://158.158.45.14:8002/technicians |
+| Documentación interactiva | http://158.158.45.14:8001/docs y http://158.158.45.14:8002/docs |
+| Estado de salud | http://158.158.45.14:8001/health y http://158.158.45.14:8002/health |
+
+La IP es estática mientras exista la infraestructura. Al terminar la evaluación se elimina con `terraform destroy` para no consumir crédito.
+
+### Guía rápida
+
+| Quiero... | Sección |
+|---|---|
+| Entender la arquitectura | [4. Arquitectura](#4-arquitectura) |
+| Ejecutar la aplicación en local | [6. Ejecución en local](#6-ejecución-en-local) |
+| Crear la infraestructura en Azure | [9. Infraestructura como código](#9-infraestructura-como-código) |
+| Desplegar una nueva versión | [10. Despliegue continuo](#10-despliegue-continuo) |
+| Ver la observabilidad y las pruebas de carga | [11. Observabilidad y pruebas de carga](#11-observabilidad-y-pruebas-de-carga) |
 
 ---
 
@@ -32,7 +53,8 @@ Los dos microservicios están implementados en **Python 3.13 con FastAPI**, con 
 8. [Integración continua](#8-integración-continua)
 9. [Infraestructura como código](#9-infraestructura-como-código)
 10. [Despliegue continuo](#10-despliegue-continuo)
-11. [Gestión del proyecto](#11-gestión-del-proyecto)
+11. [Observabilidad y pruebas de carga](#11-observabilidad-y-pruebas-de-carga)
+12. [Gestión del proyecto](#12-gestión-del-proyecto)
 
 ---
 
@@ -156,6 +178,30 @@ flowchart TD
 | App cliente → Catálogo / Citas | REST sobre HTTP, con datos en JSON |
 | Citas → Catálogo | REST sobre HTTP, con datos en JSON |
 | Citas → PostgreSQL | SQL sobre TCP |
+
+### Arquitectura de despliegue
+
+```mermaid
+flowchart LR
+    DEV["Push a main"] --> CI["GitHub Actions: CI<br/>lint, tests, imágenes"]
+    CI --> GHCR[("GitHub Container Registry<br/>imágenes sha-xxxxxxx")]
+    CI --> CD["GitHub Actions: CD<br/>auditoría terraform plan"]
+    CD -- "OIDC + az vm run-command" --> VM
+    STATE[("Azure Storage<br/>estado de Terraform")] -. "lectura y bloqueo" .- CD
+    USER["Usuarios"] -- "HTTP 8001 / 8002" --> NSG["nsg-public"]
+    NSG --> VM
+    subgraph AZ["Azure spaincentral"]
+        NSG
+        VM["VM Ubuntu<br/>catalog, appointments, db"]
+        DISK[("Disco gestionado<br/>datos de PostgreSQL")]
+        VM --- DISK
+    end
+    GHCR -- "docker compose pull" --> VM
+```
+
+1. Cada `push` a `main` ejecuta CI, que publica las imágenes con la etiqueta del commit.
+2. CD comprueba con `terraform plan` que la infraestructura no tiene deriva.
+3. CD sustituye los contenedores de la VM por la nueva versión y comprueba `/health`.
 
 ---
 
@@ -626,7 +672,138 @@ La infraestructura se mantiene activa para el Hito 5 (pruebas de carga) y se des
 
 ---
 
-## 11. Gestión del proyecto
+## 11. Observabilidad y pruebas de carga
+
+### Comprobación de salud (`/health`)
+
+Cada microservicio expone un endpoint `/health`:
+
+| Servicio | Qué comprueba | Respuesta |
+|---|---|---|
+| Catálogo (`:8001/health`) | Que el proceso responde | `200` `{"status": "ok", "service": "catalog"}` |
+| Citas (`:8002/health`) | La conexión con PostgreSQL (`SELECT 1`) y que el Catálogo responde | `200` si todo está bien, `503` si falla alguna dependencia |
+
+Ejemplo de respuesta del Servicio de Citas:
+
+```json
+{"status": "ok", "service": "appointments", "checks": {"database": "ok", "catalog": "ok"}}
+```
+
+Si falla una dependencia, la respuesta indica cuál:
+
+```json
+{"status": "error", "service": "appointments", "checks": {"database": "ok", "catalog": "error"}}
+```
+
+Respuesta de los dos servicios desplegados en Azure:
+
+![Health checks en Azure](docs/hito5/00-health.png)
+
+El endpoint se usa en tres sitios:
+
+- **Docker**: los dos `Dockerfile` tienen una instrucción `HEALTHCHECK` que llama a `/health` cada 30 segundos. Si falla tres veces seguidas, Docker marca el contenedor como `unhealthy`.
+- **Despliegue**: `deploy/deploy.sh` espera a que los dos `/health` respondan antes de dar el despliegue por bueno; si no, vuelve a la versión anterior.
+- **Pipeline de CD**: el último paso comprueba los dos `/health` desde Internet.
+
+### Logs estructurados en JSON
+
+Los dos servicios escriben sus logs en `stdout` en formato JSON, una línea por evento (`app/logs.py`). Cada petición HTTP genera una línea con el método, la ruta, el código de estado y la duración:
+
+```json
+{"timestamp": "2026-12-30T17:24:49.754972+00:00", "level": "INFO", "service": "catalog", "logger": "catalog", "message": "request", "method": "GET", "path": "/health", "status": 200, "duration_ms": 1.73}
+```
+
+- Los mensajes del propio servidor (Uvicorn) también salen en JSON, y se desactiva su log de acceso para no duplicar líneas.
+- Las respuestas `5xx` se registran con nivel `ERROR`, y las excepciones incluyen la traza en el campo `exception`.
+- Como cada línea es un objeto JSON, los logs se pueden filtrar por campo (por ejemplo, todas las peticiones con `status` 503 o con `duration_ms` mayor de 500).
+
+Los logs se consultan desde el portal de Azure, sin abrir SSH, con *Ejecutar comando* (`RunShellScript`) sobre la VM:
+
+```bash
+az vm run-command invoke -g rg-nail-booking -n vm-nail-booking --command-id RunShellScript \
+  --scripts "cd /opt/nail-booking && docker compose logs --tail 20 catalog appointments"
+```
+
+![Logs JSON en Azure](docs/hito5/01-logs-json.png)
+
+En la captura se ven las llamadas a `/health` que hace el `HEALTHCHECK` de Docker cada 30 segundos en cada contenedor.
+
+### Pruebas de carga
+
+La prueba usa [k6](https://k6.io), una herramienta de código abierto. El script [`loadtest/k6.js`](loadtest/k6.js) simula usuarios concurrentes contra la IP pública. Cada usuario virtual hace en paralelo cuatro peticiones (lista de servicios, presupuesto, técnicos y disponibilidad) y espera un segundo.
+
+| Fase | Duración | Usuarios concurrentes |
+|---|---|---|
+| Subida | 30 s | 0 a 20 |
+| Carga normal | 1 min | 20 |
+| Subida | 30 s | 20 a 100 |
+| Carga alta | 1 min | 100 |
+| Subida | 30 s | 100 a 300 |
+| Sobrecarga | 1 min | 300 |
+| Bajada | 30 s | 300 a 0 |
+
+Objetivos (*thresholds*): menos de un 1 % de errores, p95 por debajo de 500 ms y p99 por debajo de 1 s.
+
+Ejecución:
+
+```bash
+docker run --rm -i -e HOST=<ip-publica> grafana/k6 run - < loadtest/k6.js
+```
+
+### Resultados
+
+Prueba ejecutada el 30 de diciembre de 2026 contra la VM `Standard_B2ts_v2` (2 vCPU, 1 GiB de RAM) en `spaincentral`, durante 5 min 29 s y con un máximo de 300 usuarios concurrentes.
+
+| Métrica | Valor | Objetivo |
+|---|---|---|
+| Peticiones totales | 35 588 | |
+| Peticiones por segundo (RPS) | 108 | |
+| Latencia mediana | 27 ms | |
+| Latencia media | 251 ms | |
+| Latencia p90 | 135 ms | |
+| Latencia p95 | 282 ms | < 500 ms: cumple |
+| Latencia p99 | 5,12 s | < 1 s: no cumple |
+| Latencia máxima | 60 s (tiempo de espera de k6) | |
+| Tasa de errores (vista por k6) | 9,27 % (3 301 peticiones) | < 1 %: no cumple |
+
+![Resultado de k6](docs/hito5/02-k6-resultado.png)
+
+![Ejecución de k6](docs/hito5/03-k6-ejecucion.png)
+
+Para separar los errores de la aplicación de los de red, se contaron los códigos de estado registrados en los logs JSON de los contenedores, y se consultó el uso de CPU de la VM en Azure Monitor:
+
+| Códigos registrados por la aplicación | Número |
+|---|---|
+| `200` | 32 374 |
+| `500` | 81 |
+
+| Minuto (UTC) | Fase | CPU media | CPU máxima |
+|---|---|---|---|
+| 19:47 | 20 usuarios | 1,8 % | 1,8 % |
+| 19:48 | de 20 a 100 usuarios | 15,4 % | 20,2 % |
+| 19:49 | 100 usuarios | 37,5 % | 54,9 % |
+| 19:50 | de 100 a 300 usuarios | 72,1 % | 83,9 % |
+| 19:51 | 300 usuarios y bajada | 11,1 % | 14,7 % |
+
+![Códigos de estado y CPU](docs/hito5/04-estados-cpu.png)
+
+### Análisis
+
+- **Carga normal y alta (20 y 100 usuarios).** El sistema responde bien: la mediana es de 27 ms y el p95 de 282 ms, dentro del objetivo. La CPU no pasa del 55 %.
+- **Sobrecarga (300 usuarios).** Aparece una cola de peticiones lentas: el p99 sube a 5,12 s y algunas peticiones llegan al límite de 60 s de k6. La CPU llega al 84 %.
+- **Origen de los errores.** De las 3 301 peticiones fallidas, la aplicación solo devolvió 81 respuestas `500` (0,23 % del total). El resto (unas 3 220) no llegaron a recibir respuesta: se agotó el tiempo de espera o se cortó la conexión mientras esperaban en la cola de Uvicorn. Es decir, el servidor se satura antes de fallar.
+- **Causa de los `500`.** El log JSON del error muestra `psycopg.OperationalError: failed to resolve host 'db': Temporary failure in name resolution` en `/availability`. El Servicio de Citas abre **una conexión nueva a PostgreSQL en cada petición**, lo que obliga a resolver el nombre `db` en el DNS interno de Docker cientos de veces por segundo; con 300 usuarios esa resolución falla de forma puntual.
+- **Cuello de botella.** No es solo la CPU (no llega al 100 %), sino el diseño de concurrencia: un único proceso de Uvicorn por servicio y una conexión a la base de datos por petición. La infraestructura es una sola VM, sin autoescalado, por lo que no hay elasticidad ante el pico.
+
+**Mejoras propuestas:**
+
+1. Usar un *pool* de conexiones a PostgreSQL (`psycopg_pool`) para reutilizar conexiones y eliminar las resoluciones DNS repetidas.
+2. Ejecutar varios procesos de Uvicorn por servicio (`--workers`).
+3. Escalar horizontalmente: varias VM detrás de un balanceador (Virtual Machine Scale Sets) o un servicio PaaS de contenedores con autoescalado, como Azure Container Apps.
+
+---
+
+## 12. Gestión del proyecto
 
 ### Estrategia de ramas
 
